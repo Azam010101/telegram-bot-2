@@ -1,0 +1,160 @@
+import logging
+import requests
+import random
+import string
+import re
+import time
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
+from apscheduler.schedulers.background import BackgroundScheduler
+import pytz
+
+BOT_TOKEN = "8219770350:AAGhzm-hIu-H4xyDR-rhCzJXzKaL36_7ryk"
+ADMIN_ID = 5686279452   # 👉 यहाँ अपना Telegram user ID डालना
+BASE_URL_1SEC = "https://www.1secmail.com/api/v1/"
+
+expired_sessions = 0   # track expired sessions
+
+# ---------------------- Helper Functions ----------------------
+def generate_email():
+    username = ''.join(random.choices(string.ascii_lowercase + string.digits, k=10))
+    domain = random.choice(["1secmail.com", "1secmail.org", "1secmail.net"])
+    return username, domain, f"{username}@{domain}"
+
+def check_inbox(login, domain):
+    url = f"{BASE_URL_1SEC}?action=getMessages&login={login}&domain={domain}"
+    return requests.get(url).json()
+
+def read_message(login, domain, msg_id):
+    url = f"{BASE_URL_1SEC}?action=readMessage&login={login}&domain={domain}&id={msg_id}"
+    return requests.get(url).json()
+
+def extract_otp(text):
+    match = re.findall(r"\b\d{4,8}\b", text)
+    return match[0] if match else None
+
+# ---------------------- Telegram Commands ----------------------
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    username, domain, email = generate_email()
+    context.user_data["login"] = username
+    context.user_data["domain"] = domain
+    context.user_data["email"] = email
+    context.user_data["last_id"] = None
+    context.user_data["created_at"] = time.time()
+
+    await update.message.reply_text(
+        f"👋 Welcome {update.effective_user.first_name}!\n\n"
+        f"📧 Your personal temp mail:\n{email}\n\n"
+        f"🔄 Inbox auto-check every 5 sec\n"
+        f"🔑 OTP auto-push to this chat\n"
+        f"⏳ Session auto-deletes in 30 min\n\n"
+        f"Manual:\n"
+        f"/otp → check inbox\n"
+        f"/delite → delete session"
+    )
+
+async def otp(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if "email" not in context.user_data:
+        await update.message.reply_text("⚠️ No active session. Type /start")
+        return
+
+    login = context.user_data["login"]
+    domain = context.user_data["domain"]
+    inbox = check_inbox(login, domain)
+
+    if not inbox:
+        await update.message.reply_text("📭 No new emails yet.")
+        return
+
+    messages = []
+    for msg in inbox:
+        msg_id = msg["id"]
+        subject = msg["subject"]
+        fromm = msg["from"]
+        mail_data = read_message(login, domain, msg_id)
+        body = mail_data.get("textBody") or mail_data.get("body") or mail_data.get("htmlBody") or "No content"
+        otp_code = extract_otp(body)
+        if otp_code:
+            messages.append(f"🔑 OTP: {otp_code}\nFrom: {fromm}\nSubject: {subject}")
+        else:
+            messages.append(f"From: {fromm}\nSubject: {subject}\n\n{body}")
+
+    await update.message.reply_text("\n\n".join(messages))
+
+async def delite(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    context.user_data.clear()
+    await update.message.reply_text("🗑️ Your session deleted.")
+
+# ---------------------- Admin Stats ----------------------
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("⛔ You are not authorized to view stats.")
+        return
+
+    active_users = 0
+    details = []
+    for chat_id, data in context.application.user_data.items():
+        if "email" in data:
+            active_users += 1
+            details.append(f"👤 UserID: {chat_id}\n📧 {data['email']}\n")
+
+    text = (
+        f"📊 Bot Stats:\n\n"
+        f"👥 Active users: {active_users}\n"
+        f"🗑️ Expired sessions: {expired_sessions}\n\n"
+        f"{''.join(details) if details else 'No active sessions'}"
+    )
+
+    await update.message.reply_text(text)
+
+# ---------------------- Auto Background Checker ----------------------
+def check_new_mails(app: Application):
+    global expired_sessions
+    now = time.time()
+
+    for chat_id, data in list(app.user_data.items()):
+        if "email" not in data:
+            continue
+
+        # Auto-expire after 30 min
+        if "created_at" in data and now - data["created_at"] > 1800:
+            app.user_data.pop(chat_id, None)
+            expired_sessions += 1
+            app.bot.send_message(chat_id=chat_id, text="⏳ Session expired after 30 minutes.")
+            continue
+
+        login = data["login"]
+        domain = data["domain"]
+        inbox = check_inbox(login, domain)
+        if inbox:
+            latest = inbox[-1]
+            latest_id = latest["id"]
+            if data.get("last_id") != latest_id:
+                data["last_id"] = latest_id
+                subject = latest["subject"]
+                fromm = latest["from"]
+                mail_data = read_message(login, domain, latest_id)
+                body = mail_data.get("textBody") or mail_data.get("body") or mail_data.get("htmlBody") or "No content"
+                otp_code = extract_otp(body)
+                if otp_code:
+                    text = f"🔑 OTP Detected!\n{otp_code}\n📨 From: {fromm}\nSubject: {subject}"
+                    app.bot.send_message(chat_id=chat_id, text=text)
+
+# ---------------------- Main ----------------------
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("otp", otp))
+    app.add_handler(CommandHandler("delite", delite))
+    app.add_handler(CommandHandler("stats", stats))
+
+    tz = pytz.timezone("Asia/Kolkata")
+    scheduler = BackgroundScheduler(timezone=tz)
+    scheduler.add_job(lambda: check_new_mails(app), "interval", seconds=5)
+    scheduler.start()
+
+    print("🤖 Multi-user TempMail Bot with Admin Stats running...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
